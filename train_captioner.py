@@ -1,132 +1,141 @@
+"""
+TRAINING SCRIPT: ViT-GPT2 Image Captioning on your local Flickr8k-style dataset
+
+Dataset folder (you gave):
+  C:\Users\hvpur\OneDrive\Desktop\Cloudcraft\Datasets
+    ├── captions.txt
+    └── Images\
+        ├── *.jpg
+        └── ...
+
+Output folder (you gave):
+  C:\Users\hvpur\OneDrive\Desktop\Cloudcraft\Image caption generator
+    ├── final_model\            (saved best model)
+    └── plots\                  (graphs + history)
+
+What this script does:
+- Reads captions.txt (CSV with image, caption) [handles common Kaggle formats]
+- Splits train/val
+- Fine-tunes nlpconnect/vit-gpt2-image-captioning (VisionEncoderDecoder) [web:325]
+- Logs train loss, val loss, BLEU (caption quality metric) [web:328]
+- Saves plots + best model
+"""
+
 import os
-import re
 import csv
-import math
 import json
 import random
-from dataclasses import dataclass
 from typing import List, Tuple, Dict
 
+import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
 from PIL import Image
 from tqdm import tqdm
+
+import matplotlib.pyplot as plt
+from sacrebleu import corpus_bleu  # BLEU score implementation [web:328]
 
 from transformers import (
     VisionEncoderDecoderModel,
     ViTImageProcessor,
     GPT2TokenizerFast,
     get_linear_schedule_with_warmup,
-)
-
-import matplotlib.pyplot as plt
-from sacrebleu import corpus_bleu  # reproducible BLEU computation [web:328]
+)  # VisionEncoderDecoder documented by HF [web:325]
 
 
-# ---------------------------
-# Config
-# ---------------------------
+# =========================
+# PATHS (YOUR PATHS)
+# =========================
+DATASET_ROOT = r"C:\Users\hvpur\OneDrive\Desktop\Cloudcraft\Datasets"
+CAPTIONS_FILE = os.path.join(DATASET_ROOT, "captions.txt")
+IMAGES_DIR = os.path.join(DATASET_ROOT, "Images")
+
+OUTPUT_ROOT = r"C:\Users\hvpur\OneDrive\Desktop\Cloudcraft\Image caption generator"
+SAVE_MODEL_DIR = os.path.join(OUTPUT_ROOT, "final_model")
+PLOTS_DIR = os.path.join(OUTPUT_ROOT, "plots")
+
+
+# =========================
+# TRAINING CONFIG
+# =========================
 SEED = 42
 MODEL_ID = "nlpconnect/vit-gpt2-image-captioning"
 MAX_LEN = 50
 
-BATCH_SIZE = 8          # increase if GPU allows
 EPOCHS = 3
+BATCH_SIZE = 8          # reduce to 2/4 if you get CUDA OOM
 LR = 5e-5
 WEIGHT_DECAY = 0.01
 WARMUP_RATIO = 0.05
-NUM_WORKERS = 2
+NUM_WORKERS = 2         # set 0 on Windows if DataLoader hangs
+PIN_MEMORY = True
 
-TRAIN_FRACTION = 0.9    # train/val split
-LIMIT_CAPTIONS = None   # set e.g. 20000 for quick runs
+TRAIN_FRACTION = 0.90   # 90/10 train/val
+LIMIT_PAIRS = None      # set e.g. 20000 for quicker testing
 
-SAVE_DIR = "./final_vitgpt2_flickr8k"
-PLOTS_DIR = "./plots"
-os.makedirs(PLOTS_DIR, exist_ok=True)
+# BLEU evaluation subset for speed; set to None to evaluate full val set (slower)
+BLEU_MAX_BATCHES = 50
 
 
-def set_seed(seed: int = 42):
+# =========================
+# UTILS
+# =========================
+def ensure_dirs():
+    os.makedirs(OUTPUT_ROOT, exist_ok=True)
+    os.makedirs(SAVE_MODEL_DIR, exist_ok=True)
+    os.makedirs(PLOTS_DIR, exist_ok=True)
+
+
+def set_seed(seed: int):
     random.seed(seed)
+    np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
 
-# ---------------------------
-# Parse captions
-# ---------------------------
-def find_images_dir(root: str) -> str:
-    candidates = [
-        os.path.join(root, "Images"),
-        os.path.join(root, "images"),
-        os.path.join(root, "Flicker8k_Dataset"),
-        os.path.join(root, "flickr8k", "Images"),
-    ]
-    for c in candidates:
-        if os.path.isdir(c):
-            return c
-    # fallback: search for a directory containing jpg
-    for dirpath, dirnames, filenames in os.walk(root):
-        if any(fn.lower().endswith(".jpg") for fn in filenames):
-            return dirpath
-    raise FileNotFoundError("Could not locate images directory (jpg files).")
-
-
-def load_flickr8k_pairs(root: str) -> List[Tuple[str, str]]:
+def load_caption_pairs_from_captions_txt(captions_path: str) -> List[Tuple[str, str]]:
     """
-    Returns list of (image_filename, caption_text).
-    Supports:
-      - Flickr8k.token.txt:  image.jpg#0<TAB>caption
-      - captions.txt (csv):  image,caption
+    Reads captions.txt that is usually a CSV with header like:
+      image,caption
+    Sometimes it may be:
+      image_name,comment
+    We will assume first column is image filename, second column is caption.
     """
-    token_path = os.path.join(root, "Flickr8k.token.txt")
-    caps_path = os.path.join(root, "captions.txt")
+    if not os.path.isfile(captions_path):
+        raise FileNotFoundError(f"captions.txt not found at: {captions_path}")
+
+    with open(captions_path, "r", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        rows = list(reader)
+
+    if not rows:
+        raise ValueError("captions.txt is empty.")
+
+    # detect header
+    header = ",".join(rows[0]).lower()
+    start_idx = 1 if ("caption" in header or "image" in header or "comment" in header) else 0
 
     pairs = []
+    for r in rows[start_idx:]:
+        if len(r) < 2:
+            continue
+        img = r[0].strip()
+        cap = r[1].strip()
+        if img and cap:
+            pairs.append((img, cap))
 
-    if os.path.isfile(token_path):
-        with open(token_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                # example: 1000268201_693b08cb0e.jpg#0\tA child ...
-                if "\t" in line:
-                    img_part, caption = line.split("\t", 1)
-                else:
-                    # sometimes space-separated
-                    parts = line.split(maxsplit=1)
-                    if len(parts) != 2:
-                        continue
-                    img_part, caption = parts
-                img = img_part.split("#")[0]
-                pairs.append((img, caption))
-        return pairs
+    if not pairs:
+        raise ValueError("No (image, caption) pairs parsed from captions.txt. Check file format.")
 
-    if os.path.isfile(caps_path):
-        # many Kaggle flickr8k sets have header row
-        with open(caps_path, "r", encoding="utf-8") as f:
-            reader = csv.reader(f)
-            rows = list(reader)
-        # detect header
-        start = 1 if rows and ("caption" in ",".join(rows[0]).lower()) else 0
-        for r in rows[start:]:
-            if len(r) < 2:
-                continue
-            img, caption = r[0].strip(), r[1].strip()
-            pairs.append((img, caption))
-        return pairs
-
-    raise FileNotFoundError("No Flickr8k.token.txt or captions.txt found in dataset root.")
+    return pairs
 
 
-# ---------------------------
-# Dataset
-# ---------------------------
-class Flickr8kCaptionDataset(Dataset):
-    def __init__(self, pairs, images_dir, image_processor, tokenizer, max_len=50):
+class LocalCaptionDataset(Dataset):
+    def __init__(self, pairs, images_dir, processor, tokenizer, max_len=50):
         self.pairs = pairs
         self.images_dir = images_dir
-        self.image_processor = image_processor
+        self.processor = processor
         self.tokenizer = tokenizer
         self.max_len = max_len
 
@@ -135,13 +144,15 @@ class Flickr8kCaptionDataset(Dataset):
 
     def __getitem__(self, idx):
         img_name, caption = self.pairs[idx]
-        caption = str(caption).strip()
-
         img_path = os.path.join(self.images_dir, img_name)
+
+        # Load image
         image = Image.open(img_path).convert("RGB")
 
-        pixel_values = self.image_processor(images=image, return_tensors="pt").pixel_values.squeeze(0)
+        # Image -> pixel_values
+        pixel_values = self.processor(images=image, return_tensors="pt").pixel_values.squeeze(0)
 
+        # Text -> labels
         labels = self.tokenizer(
             caption,
             max_length=self.max_len,
@@ -150,54 +161,34 @@ class Flickr8kCaptionDataset(Dataset):
             return_tensors="pt"
         ).input_ids.squeeze(0)
 
-        return {"pixel_values": pixel_values, "labels": labels, "raw_caption": caption, "img_name": img_name}
+        return {
+            "pixel_values": pixel_values,
+            "labels": labels,
+            "raw_caption": caption,
+            "img_name": img_name,
+        }
 
 
 def collate_fn(batch):
     pixel_values = torch.stack([b["pixel_values"] for b in batch])
     labels = torch.stack([b["labels"] for b in batch])
-    raw = [b["raw_caption"] for b in batch]
-    imgs = [b["img_name"] for b in batch]
-    return {"pixel_values": pixel_values, "labels": labels, "raw_caption": raw, "img_name": imgs}
+    raw_caps = [b["raw_caption"] for b in batch]
+    img_names = [b["img_name"] for b in batch]
+    return {
+        "pixel_values": pixel_values,
+        "labels": labels,
+        "raw_caption": raw_caps,
+        "img_name": img_names,
+    }
 
 
-# ---------------------------
-# Train / Eval
-# ---------------------------
-@torch.no_grad()
-def evaluate_bleu(model, tokenizer, val_loader, device, max_len=50, num_batches=20):
-    model.eval()
-    preds = []
-    refs = []
-
-    for i, batch in enumerate(val_loader):
-        if i >= num_batches:
-            break
-        pixel_values = batch["pixel_values"].to(device)
-
-        out_ids = model.generate(
-            pixel_values,
-            num_beams=4,
-            max_length=max_len,
-            early_stopping=True
-        )
-        pred_texts = tokenizer.batch_decode(out_ids, skip_special_tokens=True)
-        preds.extend([p.strip() for p in pred_texts])
-
-        # sacrebleu wants list of references-per-system; we provide one reference each
-        refs.extend([r.strip() for r in batch["raw_caption"]])
-
-    bleu = corpus_bleu(preds, [refs]).score  # [web:328]
-    return bleu, preds[:5], refs[:5]
-
-
-def train_one_epoch(model, optimizer, scheduler, train_loader, device):
+def train_one_epoch(model, optimizer, scheduler, loader, device):
     model.train()
     total_loss = 0.0
 
-    for batch in tqdm(train_loader, desc="Train", leave=False):
-        pixel_values = batch["pixel_values"].to(device)
-        labels = batch["labels"].to(device)
+    for batch in tqdm(loader, desc="Train", leave=False):
+        pixel_values = batch["pixel_values"].to(device, non_blocking=True)
+        labels = batch["labels"].to(device, non_blocking=True)
 
         out = model(pixel_values=pixel_values, labels=labels)
         loss = out.loss
@@ -209,48 +200,133 @@ def train_one_epoch(model, optimizer, scheduler, train_loader, device):
 
         total_loss += loss.item()
 
-    return total_loss / max(1, len(train_loader))
+    return total_loss / max(1, len(loader))
 
 
 @torch.no_grad()
-def eval_loss(model, val_loader, device):
+def eval_loss(model, loader, device):
     model.eval()
-    total = 0.0
-    for batch in tqdm(val_loader, desc="EvalLoss", leave=False):
-        pixel_values = batch["pixel_values"].to(device)
-        labels = batch["labels"].to(device)
+    total_loss = 0.0
+    for batch in tqdm(loader, desc="ValLoss", leave=False):
+        pixel_values = batch["pixel_values"].to(device, non_blocking=True)
+        labels = batch["labels"].to(device, non_blocking=True)
         out = model(pixel_values=pixel_values, labels=labels)
-        total += out.loss.item()
-    return total / max(1, len(val_loader))
+        total_loss += out.loss.item()
+    return total_loss / max(1, len(loader))
 
 
-# ---------------------------
-# Main
-# ---------------------------
+@torch.no_grad()
+def eval_bleu_subset(model, tokenizer, loader, device, max_len=50, max_batches=50):
+    """
+    BLEU for captioning is an "accuracy-like" metric for generation tasks. [web:328]
+    We evaluate on a subset for speed; set max_batches=None for full validation.
+    """
+    model.eval()
+    preds = []
+    refs = []
+
+    for i, batch in enumerate(tqdm(loader, desc="ValBLEU", leave=False)):
+        if (max_batches is not None) and (i >= max_batches):
+            break
+
+        pixel_values = batch["pixel_values"].to(device, non_blocking=True)
+
+        out_ids = model.generate(
+            pixel_values,
+            num_beams=4,
+            max_length=max_len,
+            early_stopping=True
+        )
+        pred_texts = tokenizer.batch_decode(out_ids, skip_special_tokens=True)
+        preds.extend([p.strip() for p in pred_texts])
+
+        refs.extend([r.strip() for r in batch["raw_caption"]])
+
+    bleu = corpus_bleu(preds, [refs]).score  # [web:328]
+    return bleu, preds[:5], refs[:5]
+
+
+def plot_and_save(history: Dict[str, List[float]]):
+    epochs = list(range(1, len(history["train_loss"]) + 1))
+
+    plt.figure(figsize=(14, 4))
+
+    plt.subplot(1, 3, 1)
+    plt.plot(epochs, history["train_loss"], marker="o", label="Train loss")
+    plt.title("Train loss")
+    plt.xlabel("Epoch")
+    plt.ylabel("Loss")
+    plt.grid(True)
+    plt.legend()
+
+    plt.subplot(1, 3, 2)
+    plt.plot(epochs, history["val_loss"], marker="o", label="Val loss")
+    plt.title("Validation loss")
+    plt.xlabel("Epoch")
+    plt.ylabel("Loss")
+    plt.grid(True)
+    plt.legend()
+
+    plt.subplot(1, 3, 3)
+    plt.plot(epochs, history["bleu"], marker="o", label="BLEU")
+    plt.title("BLEU (caption quality)")
+    plt.xlabel("Epoch")
+    plt.ylabel("BLEU")
+    plt.grid(True)
+    plt.legend()
+
+    out_png = os.path.join(PLOTS_DIR, "training_metrics.png")
+    plt.tight_layout()
+    plt.savefig(out_png, dpi=200)
+    plt.show()
+    print("📈 Saved plot:", out_png)
+
+    out_json = os.path.join(PLOTS_DIR, "history.json")
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2)
+    print("📝 Saved history:", out_json)
+
+
 def main():
+    ensure_dirs()
     set_seed(SEED)
 
-    # --------- CHANGE THIS ----------
-    DATASET_ROOT = r"/path/to/your/flickr8k"  # <-- set this
-    # -------------------------------
+    if not os.path.isdir(IMAGES_DIR):
+        raise FileNotFoundError(f"Images folder not found: {IMAGES_DIR}")
+    if not os.path.isfile(CAPTIONS_FILE):
+        raise FileNotFoundError(f"captions.txt not found: {CAPTIONS_FILE}")
 
-    images_dir = find_images_dir(DATASET_ROOT)
-    pairs = load_flickr8k_pairs(DATASET_ROOT)
+    pairs = load_caption_pairs_from_captions_txt(CAPTIONS_FILE)
 
-    # optional limit
-    if LIMIT_CAPTIONS is not None:
-        pairs = pairs[:LIMIT_CAPTIONS]
+    # Filter pairs whose images exist (important)
+    filtered = []
+    missing = 0
+    for img, cap in pairs:
+        if os.path.isfile(os.path.join(IMAGES_DIR, img)):
+            filtered.append((img, cap))
+        else:
+            missing += 1
+
+    if missing > 0:
+        print(f"⚠️ Skipped {missing} caption rows because image file was missing.")
+
+    pairs = filtered
+    if LIMIT_PAIRS is not None:
+        pairs = pairs[:LIMIT_PAIRS]
 
     random.shuffle(pairs)
     n_train = int(TRAIN_FRACTION * len(pairs))
     train_pairs = pairs[:n_train]
     val_pairs = pairs[n_train:]
 
-    print(f"Images dir: {images_dir}")
     print(f"Total pairs: {len(pairs)} | Train: {len(train_pairs)} | Val: {len(val_pairs)}")
 
+    # Device
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("Device:", device)
+
     # Model + processors [web:325]
-    image_processor = ViTImageProcessor.from_pretrained(MODEL_ID)
+    processor = ViTImageProcessor.from_pretrained(MODEL_ID)
     tokenizer = GPT2TokenizerFast.from_pretrained(MODEL_ID)
     tokenizer.pad_token = tokenizer.eos_token
 
@@ -259,18 +335,24 @@ def main():
     model.config.pad_token_id = tokenizer.pad_token_id
     model.config.eos_token_id = tokenizer.eos_token_id
     model.config.decoder_start_token_id = tokenizer.bos_token_id if tokenizer.bos_token_id is not None else tokenizer.eos_token_id
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
-    print("Device:", device)
 
-    train_ds = Flickr8kCaptionDataset(train_pairs, images_dir, image_processor, tokenizer, max_len=MAX_LEN)
-    val_ds   = Flickr8kCaptionDataset(val_pairs, images_dir, image_processor, tokenizer, max_len=MAX_LEN)
+    # DataLoaders
+    # On Windows, if you get freezing/hanging, set NUM_WORKERS=0 above.
+    train_ds = LocalCaptionDataset(train_pairs, IMAGES_DIR, processor, tokenizer, max_len=MAX_LEN)
+    val_ds = LocalCaptionDataset(val_pairs, IMAGES_DIR, processor, tokenizer, max_len=MAX_LEN)
 
-    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=NUM_WORKERS, collate_fn=collate_fn, pin_memory=True)
-    val_loader   = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS, collate_fn=collate_fn, pin_memory=True)
+    train_loader = DataLoader(
+        train_ds, batch_size=BATCH_SIZE, shuffle=True,
+        num_workers=NUM_WORKERS, pin_memory=PIN_MEMORY,
+        collate_fn=collate_fn
+    )
+    val_loader = DataLoader(
+        val_ds, batch_size=BATCH_SIZE, shuffle=False,
+        num_workers=NUM_WORKERS, pin_memory=PIN_MEMORY,
+        collate_fn=collate_fn
+    )
 
-    # Optimizer
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
 
     total_steps = EPOCHS * len(train_loader)
@@ -278,21 +360,25 @@ def main():
     scheduler = get_linear_schedule_with_warmup(optimizer, warmup_steps, total_steps)
 
     history = {"train_loss": [], "val_loss": [], "bleu": []}
-
     best_val = float("inf")
 
     for epoch in range(1, EPOCHS + 1):
-        print(f"\n=== Epoch {epoch}/{EPOCHS} ===")
+        print(f"\n====================")
+        print(f"Epoch {epoch}/{EPOCHS}")
+        print(f"====================")
 
         tr_loss = train_one_epoch(model, optimizer, scheduler, train_loader, device)
         vl_loss = eval_loss(model, val_loader, device)
-        bleu, sample_preds, sample_refs = evaluate_bleu(model, tokenizer, val_loader, device, max_len=MAX_LEN, num_batches=20)
+        bleu, sample_preds, sample_refs = eval_bleu_subset(
+            model, tokenizer, val_loader, device,
+            max_len=MAX_LEN, max_batches=BLEU_MAX_BATCHES
+        )
 
         history["train_loss"].append(tr_loss)
         history["val_loss"].append(vl_loss)
         history["bleu"].append(bleu)
 
-        print(f"Train loss: {tr_loss:.4f} | Val loss: {vl_loss:.4f} | BLEU (subset): {bleu:.2f}")
+        print(f"Train loss: {tr_loss:.4f} | Val loss: {vl_loss:.4f} | BLEU(subset): {bleu:.2f}")
 
         print("\nSample predictions:")
         for p, r in zip(sample_preds, sample_refs):
@@ -300,45 +386,19 @@ def main():
             print(f"Ref : {r}")
             print("---")
 
-        # Save best model
+        # Save best model checkpoint
         if vl_loss < best_val:
             best_val = vl_loss
-            os.makedirs(SAVE_DIR, exist_ok=True)
-            model.save_pretrained(SAVE_DIR)
-            tokenizer.save_pretrained(SAVE_DIR)
-            image_processor.save_pretrained(SAVE_DIR)
-            print(f"💾 Saved best model to {SAVE_DIR}")
+            model.save_pretrained(SAVE_MODEL_DIR)
+            tokenizer.save_pretrained(SAVE_MODEL_DIR)
+            processor.save_pretrained(SAVE_MODEL_DIR)
+            print(f"💾 Saved BEST model checkpoint to: {SAVE_MODEL_DIR}")
 
-        # Save history each epoch
-        with open(os.path.join(PLOTS_DIR, "history.json"), "w") as f:
-            json.dump(history, f, indent=2)
+        plot_and_save(history)
 
-    # Plots
-    epochs = list(range(1, EPOCHS + 1))
-
-    plt.figure(figsize=(12,4))
-    plt.subplot(1,2,1)
-    plt.plot(epochs, history["train_loss"], marker="o", label="Train loss")
-    plt.plot(epochs, history["val_loss"], marker="o", label="Val loss")
-    plt.title("Loss vs Epoch")
-    plt.xlabel("Epoch")
-    plt.ylabel("Loss")
-    plt.grid(True)
-    plt.legend()
-
-    plt.subplot(1,2,2)
-    plt.plot(epochs, history["bleu"], marker="o", label="BLEU")
-    plt.title("BLEU vs Epoch (subset)")
-    plt.xlabel("Epoch")
-    plt.ylabel("BLEU")
-    plt.grid(True)
-    plt.legend()
-
-    out_path = os.path.join(PLOTS_DIR, "training_curves.png")
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=200)
-    plt.show()
-    print("📈 Saved plot:", out_path)
+    print("\n✅ Training finished.")
+    print("Model folder:", SAVE_MODEL_DIR)
+    print("Plots folder:", PLOTS_DIR)
 
 
 if __name__ == "__main__":
